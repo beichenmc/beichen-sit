@@ -1,0 +1,7 @@
+# sit — /sit, click-sit, player sit, /lay, /bellyflop, /crawl, /gsit toggle|playertoggle|reload.
+# Listed here so the server advertises the commands in the `commands` packet.
+# Config: plugins/sit/config.yml (every key optional, see src/config.rs).
+commands = ["sit", "lay", "bellyflop", "crawl", "gsit"]
+
+[permissions]
+"gsit.reload" = "op"
