@@ -2,7 +2,7 @@
 
 Independent Rust/WASM sitting and pose plugin for BeichenMC with GSit-compatible `/sit`, `/lay`, `/bellyflop`, `/crawl`, `/gsit`, and config.
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 
