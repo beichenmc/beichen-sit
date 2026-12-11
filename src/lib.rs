@@ -57,7 +57,7 @@ use parking_lot::Mutex;
 
 use bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
 use bindings::beichenmc::plugin::events::{self, BlockFace, EntityRef, Event, EventKind, Hand, InteractAction};
-use bindings::beichenmc::plugin::types::{BlockPos, ChatTarget, PlayerInfo, Priority, Vec3};
+use bindings::beichenmc::plugin::types::{BlockPos, ChatTarget, GameMode, PlayerInfo, Priority, Vec3};
 use bindings::beichenmc::plugin::{entity, inventory, log, player, scheduler, server, storage, world};
 use bindings::Guest;
 use beichen_plugin_fmt::legacy_to_json;
@@ -180,6 +180,16 @@ fn flip(uuid: &str, key: &str, set: impl FnOnce(&mut State) -> &mut BTreeSet<Str
     now_off
 }
 
+/// Coordinate listeners shared between seats and poses (`EntityDamage` and `GameModeChange`) so an
+/// idle server never pays for guest calls.
+pub(crate) fn sync_shared_listeners() {
+    let (any_seats, get_up_damage) = with_state(|s| (!s.seats.is_empty(), s.config.sit.get_up_damage));
+    let any_poses = poses::any_active();
+    let any_frozen = poses::any_frozen();
+    events::set_listening(EventKind::EntityDamage, any_frozen || (any_seats && get_up_damage));
+    events::set_listening(EventKind::GameModeChange, any_poses || any_seats);
+}
+
 /// Start the sweep timer while seats exist, stop it when none are left.
 fn sync_sweep() {
     let (start, stop) = with_state(|s| match (s.seats.is_empty(), s.sweep) {
@@ -199,6 +209,7 @@ fn sync_sweep() {
         let task = scheduler::run_task_timer(SWEEP_TICKS, SWEEP_TICKS);
         with_state(|s| s.sweep = Some(task));
     }
+    sync_shared_listeners();
 }
 
 /// Pop this player's seats.
@@ -216,6 +227,19 @@ fn remove_seats_of(player: &str) {
         entity::remove(seat.eid);
     }
     sync_sweep();
+}
+
+/// Dismount and remove all seats belonging to `player`.
+fn stand_up_player(player: &str) -> bool {
+    let mine = take_seats_of(player);
+    let had = !mine.is_empty();
+    for seat in &mine {
+        stand_up(seat);
+    }
+    if had {
+        sync_sweep();
+    }
+    had
 }
 
 fn is_seat_of(player: &str, eid: i32) -> bool {
@@ -284,9 +308,9 @@ fn stand_up(seat: &Seat) {
 /// stand behind), forget seats whose entity is already gone, and stand up the
 /// riders whose block is gone (get-up-break).
 fn sweep() {
-    let seats: Vec<Seat> = with_state(|s| {
+    let (seats, get_up_break): (Vec<Seat>, bool) = with_state(|s| {
         s.just_clicked.clear();
-        s.seats.clone()
+        (s.seats.clone(), s.config.sit.get_up_break)
     });
     let mut gone: Vec<i32> = Vec::new();
     for seat in &seats {
@@ -297,7 +321,7 @@ fn sweep() {
                 gone.push(seat.eid);
             }
             Some(_) => {
-                if blocks::no_floor(&world::get_block(&seat.world, seat.block)) {
+                if get_up_break && blocks::no_floor(&world::get_block(&seat.world, seat.block)) {
                     stand_up(seat);
                     gone.push(seat.eid);
                 }
@@ -350,15 +374,38 @@ fn sit_command(sender: &CommandSender) {
     }
 }
 
+fn within_max_distance(px: f64, py: f64, pz: f64, pos: BlockPos, max_distance: f64) -> bool {
+    if max_distance <= 0.0 {
+        return true;
+    }
+    let dx = px - (f64::from(pos.x) + 0.5);
+    let dy = py - (f64::from(pos.y) + 0.5);
+    let dz = pz - (f64::from(pos.z) + 0.5);
+    (dx * dx + dy * dy + dz * dz) <= max_distance * max_distance
+}
+
 /// A right-click on a block. Returns whether the click is cancelled.
 fn on_click(player: &str, pos: BlockPos, face: Option<BlockFace>, hand: Option<Hand>, item: Option<&[u8]>) -> bool {
     let key = player.to_ascii_lowercase();
     if hand == Some(Hand::OffHand) {
-        // The off-hand half of a click that just sat the player.
-        return with_state(|s| s.just_clicked.contains(&key));
+        // Consume the off-hand half of a click that just sat the player.
+        return with_state(|s| {
+            if let Some(idx) = s.just_clicked.iter().position(|p| p == &key) {
+                s.just_clicked.swap_remove(idx);
+                true
+            } else {
+                false
+            }
+        });
     }
-    let (enabled, empty_only, toggled_off) =
-        with_state(|s| (s.config.sit.block_sit, s.config.sit.empty_hand_only, s.sit_off.contains(&key)));
+    let (enabled, empty_only, max_distance, toggled_off) = with_state(|s| {
+        (
+            s.config.sit.block_sit,
+            s.config.sit.empty_hand_only,
+            s.config.sit.max_distance,
+            s.sit_off.contains(&key),
+        )
+    });
     if !enabled || toggled_off || face != Some(BlockFace::Up) {
         return false;
     }
@@ -367,6 +414,9 @@ fn on_click(player: &str, pos: BlockPos, face: Option<BlockFace>, hand: Option<H
     }
     let Some(info) = server::get_player_info(player) else { return false };
     if info.game_mode == "spectator" || with_state(|s| s.config.world_blocked(&info.world)) {
+        return false;
+    }
+    if !within_max_distance(info.x, info.y, info.z, pos, max_distance) {
         return false;
     }
     let Some(height) = blocks::click_seat_height(&world::get_block(&info.world, pos)) else {
@@ -512,6 +562,7 @@ fn gsit_command(sender: &CommandSender, args: &[String]) {
             }
             let config = load_config();
             with_state(|s| s.config = config);
+            sync_shared_listeners();
             reply(sender, "&aConfiguración recargada.");
         }
         _ => reply(sender, "&eUso: /gsit <toggle|playertoggle|reload>"),
@@ -536,6 +587,7 @@ impl Guest for Sit {
         events::register(EventKind::DimensionChange, Priority::Monitor, false);
         events::register(EventKind::PlayerTeleport, Priority::Monitor, true);
         events::register(EventKind::PlayerMove, Priority::Monitor, true);
+        events::register(EventKind::GameModeChange, Priority::Monitor, false);
         poses::init_listeners();
         let config = load_config();
         let sit_off = load_set(SIT_OFF_KEY);
@@ -576,8 +628,18 @@ impl Guest for Sit {
             Event::EntityDamage(damage) => {
                 if let EntityRef::Player(victim) = &damage.victim {
                     poses::on_damage(victim);
+                    if with_state(|s| s.config.sit.get_up_damage) {
+                        stand_up_player(victim);
+                    }
                 }
                 Event::EntityDamage(damage)
+            }
+            Event::GameModeChange(gm) => {
+                if matches!(gm.mode, GameMode::Spectator) {
+                    stand_up_player(&gm.player);
+                    poses::end(&gm.player);
+                }
+                Event::GameModeChange(gm)
             }
             Event::PlayerDeath(death) => {
                 poses::end(&death.player);
@@ -659,3 +721,16 @@ impl Guest for Sit {
 }
 
 bindings::export!(Sit with_types_in bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_distance_zero_is_unlimited_and_positive_enforces_radius() {
+        let block = BlockPos { x: 10, y: 64, z: 10 };
+        assert!(within_max_distance(100.0, 64.0, 100.0, block, 0.0));
+        assert!(within_max_distance(10.5, 64.5, 13.5, block, 3.0));
+        assert!(!within_max_distance(10.5, 64.5, 13.6, block, 3.0));
+    }
+}

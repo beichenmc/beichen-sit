@@ -3,7 +3,7 @@
 [package]
 name = "sit"
 description = "Independent Rust/WASM sitting and pose plugin for BeichenMC (/sit, click-sit on stairs, slabs and carpets, player sit, /lay, /bellyflop, /crawl)."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false

@@ -90,23 +90,28 @@ pub fn kind_of(player: &str) -> Option<Kind> {
     POSED.lock().iter().find(|p| p.player == key).map(|p| p.kind)
 }
 
+pub fn any_active() -> bool {
+    !POSED.lock().is_empty()
+}
+
+pub fn any_frozen() -> bool {
+    POSED.lock().iter().any(|p| p.kind.frozen())
+}
+
 /// Listen only for what the current poses need: the move handler while someone
-/// crawls, damage while someone is frozen, and the other end triggers while
-/// anyone is posed. An idle server makes no guest call for any of them.
+/// crawls, and the pose-only end triggers while anyone is posed. Shared
+/// listeners (`EntityDamage`, `GameModeChange`) are coordinated with seats via
+/// `crate::sync_shared_listeners()`.
 fn sync_listeners() {
-    let (any, crawler, frozen) = {
+    let (any, crawler) = {
         let all = POSED.lock();
-        (
-            !all.is_empty(),
-            all.iter().any(|p| p.kind == Kind::Crawl),
-            all.iter().any(|p| p.kind.frozen()),
-        )
+        (!all.is_empty(), all.iter().any(|p| p.kind == Kind::Crawl))
     };
     events::set_listening(EventKind::PlayerMove, crawler);
-    events::set_listening(EventKind::EntityDamage, frozen);
     for kind in [EventKind::Sneak, EventKind::PlayerDeath, EventKind::DimensionChange, EventKind::PlayerTeleport] {
         events::set_listening(kind, any);
     }
+    crate::sync_shared_listeners();
 }
 
 /// `on-enable`, after the registrations: nobody is posed yet.
