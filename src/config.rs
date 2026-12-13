@@ -27,6 +27,12 @@ pub struct SitConfig {
     pub block_sit: bool,
     /// The click must be made with an empty main hand.
     pub empty_hand_only: bool,
+    /// Stand the player up when the block under their seat disappears.
+    pub get_up_break: bool,
+    /// Stand the player up when they take damage while seated.
+    pub get_up_damage: bool,
+    /// Maximum distance in blocks for click-sitting (`0.0` = unlimited).
+    pub max_distance: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -45,7 +51,13 @@ impl Default for PlayerSitConfig {
 
 impl Default for SitConfig {
     fn default() -> Self {
-        Self { block_sit: true, empty_hand_only: true }
+        Self {
+            block_sit: true,
+            empty_hand_only: true,
+            get_up_break: true,
+            get_up_damage: false,
+            max_distance: 0.0,
+        }
     }
 }
 
@@ -93,9 +105,12 @@ mod tests {
     #[test]
     fn defaults_when_empty_or_partial() {
         assert_eq!(Config::from_yaml("").unwrap(), Config::default());
-        let c = Config::from_yaml("sit:\n  block-sit: false\n").unwrap();
+        let c = Config::from_yaml("sit:\n  block-sit: false\n  get-up-damage: true\n  max-distance: 3.5\n").unwrap();
         assert!(!c.sit.block_sit);
         assert!(c.sit.empty_hand_only, "unset keys keep their default");
+        assert!(c.sit.get_up_break);
+        assert!(c.sit.get_up_damage);
+        assert!((c.sit.max_distance - 3.5).abs() < 1e-9);
         assert!(c.player_sit.enabled);
         assert!(!Config::from_yaml("player-sit:\n  enabled: false\n").unwrap().player_sit.enabled);
         assert_eq!(c.command_blacklist, vec!["skin", "nick"]);

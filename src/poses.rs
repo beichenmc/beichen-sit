@@ -104,26 +104,24 @@ pub fn any_active() -> bool {
     !POSED.lock().is_empty()
 }
 
-/// Listen only for what the current poses (and seats) need: the move handler while someone
-/// crawls, damage while someone is frozen, sneak/teleport while anyone is posed, and
-/// death/dimension-change while anyone is posed OR seated. An idle server makes no guest call
-/// for any of them.
+pub fn any_frozen() -> bool {
+    POSED.lock().iter().any(|p| p.kind.frozen())
+}
+
+/// Listen only for what the current poses need: the move handler while someone
+/// crawls, and the pose-only end triggers (`Sneak`, `PlayerTeleport`) while
+/// anyone is posed. Shared listeners (`EntityDamage`, `GameModeChange`,
+/// `PlayerDeath`, `DimensionChange`) are coordinated with seats via
+/// `crate::sync_shared_listeners()`.
 fn sync_listeners() {
-    let (any, crawler, frozen) = {
+    let (any, crawler) = {
         let all = POSED.lock();
-        (
-            !all.is_empty(),
-            all.iter().any(|p| p.kind == Kind::Crawl),
-            all.iter().any(|p| p.kind.frozen()),
-        )
+        (!all.is_empty(), all.iter().any(|p| p.kind == Kind::Crawl))
     };
-    let death_and_dim = crate::lifecycle_listening(crate::any_seats(), any);
     events::set_listening(EventKind::PlayerMove, crawler);
-    events::set_listening(EventKind::EntityDamage, frozen);
     events::set_listening(EventKind::Sneak, any);
     events::set_listening(EventKind::PlayerTeleport, any);
-    events::set_listening(EventKind::PlayerDeath, death_and_dim);
-    events::set_listening(EventKind::DimensionChange, death_and_dim);
+    crate::sync_shared_listeners();
 }
 
 /// `on-enable`, after the registrations: nobody is posed yet.
