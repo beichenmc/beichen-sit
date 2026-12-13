@@ -41,6 +41,16 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Permission node gating starting this pose (ending an active pose is
+    /// always allowed so a revoked player can still stand up).
+    pub fn permission(self) -> &'static str {
+        match self {
+            Kind::Lay => "gsit.lay",
+            Kind::BellyFlop => "gsit.bellyflop",
+            Kind::Crawl => "gsit.crawl",
+        }
+    }
+
     pub fn command(name: &str) -> Option<Kind> {
         match name {
             "lay" => Some(Kind::Lay),
@@ -90,9 +100,14 @@ pub fn kind_of(player: &str) -> Option<Kind> {
     POSED.lock().iter().find(|p| p.player == key).map(|p| p.kind)
 }
 
-/// Listen only for what the current poses need: the move handler while someone
-/// crawls, damage while someone is frozen, and the other end triggers while
-/// anyone is posed. An idle server makes no guest call for any of them.
+pub fn any_active() -> bool {
+    !POSED.lock().is_empty()
+}
+
+/// Listen only for what the current poses (and seats) need: the move handler while someone
+/// crawls, damage while someone is frozen, sneak/teleport while anyone is posed, and
+/// death/dimension-change while anyone is posed OR seated. An idle server makes no guest call
+/// for any of them.
 fn sync_listeners() {
     let (any, crawler, frozen) = {
         let all = POSED.lock();
@@ -102,11 +117,13 @@ fn sync_listeners() {
             all.iter().any(|p| p.kind.frozen()),
         )
     };
+    let death_and_dim = crate::lifecycle_listening(crate::any_seats(), any);
     events::set_listening(EventKind::PlayerMove, crawler);
     events::set_listening(EventKind::EntityDamage, frozen);
-    for kind in [EventKind::Sneak, EventKind::PlayerDeath, EventKind::DimensionChange, EventKind::PlayerTeleport] {
-        events::set_listening(kind, any);
-    }
+    events::set_listening(EventKind::Sneak, any);
+    events::set_listening(EventKind::PlayerTeleport, any);
+    events::set_listening(EventKind::PlayerDeath, death_and_dim);
+    events::set_listening(EventKind::DimensionChange, death_and_dim);
 }
 
 /// `on-enable`, after the registrations: nobody is posed yet.
@@ -274,5 +291,13 @@ mod tests {
         assert_eq!(Kind::command("crawl"), Some(Kind::Crawl));
         assert_eq!(Kind::command("sit"), None);
         assert!(Kind::Lay.frozen() && Kind::BellyFlop.frozen() && !Kind::Crawl.frozen());
+    }
+
+    #[test]
+    fn pose_permission_nodes() {
+        assert_eq!(Kind::Lay.permission(), "gsit.lay");
+        assert_eq!(Kind::BellyFlop.permission(), "gsit.bellyflop");
+        assert_eq!(Kind::Crawl.permission(), "gsit.crawl");
+        assert_eq!(Kind::command("lay").map(|k| k.permission()), Some("gsit.lay"));
     }
 }

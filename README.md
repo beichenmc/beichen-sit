@@ -2,7 +2,11 @@
 
 Independent Rust/WASM sitting and pose plugin for BeichenMC with GSit-compatible `/sit`, `/lay`, `/bellyflop`, `/crawl`, `/gsit`, and config.
 
-Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.4.1` (MC 26.4)** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
+
+## Commands & permissions
+
+- `/sit` (`gsit.sit`), `/lay` (`gsit.lay`), `/bellyflop` (`gsit.bellyflop`), `/crawl` (`gsit.crawl`), click-sitting (`gsit.click`), sitting on players (`gsit.player`), `/gsit toggle|playertoggle` (`gsit.toggle`), `/gsit reload` (`gsit.reload`, default `op`). All but `gsit.reload` default to `true`; an explicit deny in the permission backend wins over the defaults. Repeating a pose command (or sneaking) always ends the pose, even if the start permission was revoked meanwhile.
 
 ## Build
 

@@ -132,6 +132,17 @@ fn tell(player: &str, legacy: &str) {
     server::send_chat(&ChatTarget::Player(player.to_string()), &legacy_to_json(legacy));
 }
 
+/// Permission verdict with explicit-deny precedence: an explicit `false`
+/// from the permission backend wins over grants, defaults and OP.
+fn perm_granted(player: &str, node: &str) -> bool {
+    granted(player::explicit_permission(player, node), player::has_permission(player, node))
+}
+
+/// Pure explicit-deny precedence over a tri-state verdict + boolean answer.
+fn granted(explicit: Option<bool>, has: bool) -> bool {
+    explicit != Some(false) && has
+}
+
 fn reply(sender: &CommandSender, legacy: &str) {
     let target = match sender.kind {
         SenderKind::Console => ChatTarget::Console,
@@ -180,7 +191,18 @@ fn flip(uuid: &str, key: &str, set: impl FnOnce(&mut State) -> &mut BTreeSet<Str
     now_off
 }
 
-/// Start the sweep timer while seats exist, stop it when none are left.
+/// Whether `PlayerDeath` and `DimensionChange` need to be listened to: required whenever at least
+/// one seat OR one pose is active so armor-stand seats and poses are cleaned up immediately.
+pub(crate) fn lifecycle_listening(any_seats: bool, any_posed: bool) -> bool {
+    any_seats || any_posed
+}
+
+pub(crate) fn any_seats() -> bool {
+    with_state(|s| !s.seats.is_empty())
+}
+
+/// Start the sweep timer while seats exist, stop it when none are left, and keep
+/// `PlayerDeath`/`DimensionChange` subscribed while any seat or pose is active.
 fn sync_sweep() {
     let (start, stop) = with_state(|s| match (s.seats.is_empty(), s.sweep) {
         (false, None) => (true, None),
@@ -194,21 +216,30 @@ fn sync_sweep() {
     });
     if let Some(task) = stop {
         scheduler::cancel_task(task);
+        let listen = lifecycle_listening(false, poses::any_active());
+        events::set_listening(EventKind::PlayerDeath, listen);
+        events::set_listening(EventKind::DimensionChange, listen);
     }
     if start {
         let task = scheduler::run_task_timer(SWEEP_TICKS, SWEEP_TICKS);
         with_state(|s| s.sweep = Some(task));
+        events::set_listening(EventKind::PlayerDeath, true);
+        events::set_listening(EventKind::DimensionChange, true);
     }
+}
+
+/// Partition `player`'s seats out of `seats` (case-insensitive UUID match), returning the removed
+/// seats while preserving every other player's seats.
+fn drain_seats_of(seats: &mut Vec<Seat>, player: &str) -> Vec<Seat> {
+    let key = player.to_ascii_lowercase();
+    let (mine, rest): (Vec<Seat>, Vec<Seat>) = seats.drain(..).partition(|seat| seat.player == key);
+    *seats = rest;
+    mine
 }
 
 /// Pop this player's seats.
 fn take_seats_of(player: &str) -> Vec<Seat> {
-    let key = player.to_ascii_lowercase();
-    with_state(|s| {
-        let (mine, rest): (Vec<Seat>, Vec<Seat>) = s.seats.drain(..).partition(|seat| seat.player == key);
-        s.seats = rest;
-        mine
-    })
+    with_state(|s| drain_seats_of(&mut s.seats, player))
 }
 
 fn remove_seats_of(player: &str) {
@@ -330,6 +361,9 @@ fn sit_command(sender: &CommandSender) {
         }
         return;
     }
+    if !perm_granted(&info.uuid, "gsit.sit") {
+        return reply(sender, NO_PERMISSION);
+    }
     if info.game_mode == "spectator" {
         return reply(sender, CANT_SIT);
     }
@@ -359,7 +393,7 @@ fn on_click(player: &str, pos: BlockPos, face: Option<BlockFace>, hand: Option<H
     }
     let (enabled, empty_only, toggled_off) =
         with_state(|s| (s.config.sit.block_sit, s.config.sit.empty_hand_only, s.sit_off.contains(&key)));
-    if !enabled || toggled_off || face != Some(BlockFace::Up) {
+    if !enabled || toggled_off || face != Some(BlockFace::Up) || !perm_granted(player, "gsit.click") {
         return false;
     }
     if empty_only && item.is_some_and(|stack| !stack.is_empty()) {
@@ -407,6 +441,9 @@ fn pose_command(sender: &CommandSender, kind: poses::Kind) {
         poses::end(&uuid);
         return reply(sender, GOT_UP);
     }
+    if !perm_granted(&uuid, kind.permission()) {
+        return reply(sender, NO_PERMISSION);
+    }
     let Some(info) = poses::online(&uuid) else {
         return reply(sender, "&cJugador no encontrado.");
     };
@@ -429,7 +466,7 @@ fn pose_command(sender: &CommandSender, kind: poses::Kind) {
 fn on_player_click(clicker: &str, target: i32) -> bool {
     let key = clicker.to_ascii_lowercase();
     let (enabled, clicker_off) = with_state(|s| (s.config.player_sit.enabled, s.player_sit_off.contains(&key)));
-    if !enabled || clicker_off {
+    if !enabled || clicker_off || !perm_granted(clicker, "gsit.player") {
         return false;
     }
     let Some(target_info) = entity::get_entity_info(target) else { return false };
@@ -478,6 +515,9 @@ fn gsit_command(sender: &CommandSender, args: &[String]) {
             let Some(uuid) = sender.player.clone().filter(|_| matches!(sender.kind, SenderKind::Player)) else {
                 return reply(sender, PLAYERS_ONLY);
             };
+            if !perm_granted(&uuid, "gsit.toggle") {
+                return reply(sender, NO_PERMISSION);
+            }
             let now_off = flip(&uuid, SIT_OFF_KEY, |s| &mut s.sit_off);
             reply(
                 sender,
@@ -492,6 +532,9 @@ fn gsit_command(sender: &CommandSender, args: &[String]) {
             let Some(uuid) = sender.player.clone().filter(|_| matches!(sender.kind, SenderKind::Player)) else {
                 return reply(sender, PLAYERS_ONLY);
             };
+            if !perm_granted(&uuid, "gsit.toggle") {
+                return reply(sender, NO_PERMISSION);
+            }
             let now_off = flip(&uuid, PLAYER_SIT_OFF_KEY, |s| &mut s.player_sit_off);
             reply(
                 sender,
@@ -505,7 +548,7 @@ fn gsit_command(sender: &CommandSender, args: &[String]) {
         Some("reload") => {
             let allowed = match sender.kind {
                 SenderKind::Console => true,
-                SenderKind::Player => sender.player.as_deref().is_some_and(|p| player::has_permission(p, "gsit.reload")),
+                SenderKind::Player => sender.player.as_deref().is_some_and(|p| perm_granted(p, "gsit.reload")),
             };
             if !allowed {
                 return reply(sender, NO_PERMISSION);
@@ -580,10 +623,12 @@ impl Guest for Sit {
                 Event::EntityDamage(damage)
             }
             Event::PlayerDeath(death) => {
+                remove_seats_of(&death.player);
                 poses::end(&death.player);
                 Event::PlayerDeath(death)
             }
             Event::DimensionChange(change) => {
+                remove_seats_of(&change.player);
                 poses::end(&change.player);
                 Event::DimensionChange(change)
             }
@@ -643,11 +688,16 @@ impl Guest for Sit {
         let typed = args.first().map(|a| a.to_ascii_lowercase()).unwrap_or_default();
         let can_reload = match sender.kind {
             SenderKind::Console => true,
-            SenderKind::Player => sender.player.as_deref().is_some_and(|p| player::has_permission(p, "gsit.reload")),
+            SenderKind::Player => sender.player.as_deref().is_some_and(|p| perm_granted(p, "gsit.reload")),
+        };
+        let can_toggle = match sender.kind {
+            SenderKind::Console => true,
+            SenderKind::Player => sender.player.as_deref().is_some_and(|p| perm_granted(p, "gsit.toggle")),
         };
         ["toggle", "playertoggle", "reload"]
             .into_iter()
             .filter(|sub| *sub != "reload" || can_reload)
+            .filter(|sub| (*sub != "toggle" && *sub != "playertoggle") || can_toggle)
             .filter(|sub| sub.starts_with(&typed))
             .map(String::from)
             .collect()
@@ -659,3 +709,53 @@ impl Guest for Sit {
 }
 
 bindings::export!(Sit with_types_in bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_deny_wins_over_grants_and_op_defaults() {
+        assert!(!granted(Some(false), true));
+        assert!(!granted(Some(false), false));
+        assert!(granted(Some(true), true));
+        assert!(granted(None, true));
+        assert!(!granted(None, false));
+    }
+
+    #[test]
+    fn death_and_dimension_change_clear_player_seats_and_keep_listeners_active_while_seated() {
+        let mut seats = vec![
+            Seat {
+                player: "00000000-0000-0000-0000-00000000000a".into(),
+                eid: 101,
+                world: "minecraft:overworld".into(),
+                block: BlockPos { x: 1, y: 64, z: 2 },
+            },
+            Seat {
+                player: "00000000-0000-0000-0000-00000000000b".into(),
+                eid: 202,
+                world: "minecraft:overworld".into(),
+                block: BlockPos { x: 5, y: 64, z: 6 },
+            },
+        ];
+
+        // While seated with zero poses active, PlayerDeath and DimensionChange must remain enabled.
+        assert!(lifecycle_listening(true, false));
+        assert!(lifecycle_listening(false, true));
+        assert!(!lifecycle_listening(false, false));
+
+        // PlayerDeath clears player A's seat immediately (case-insensitive UUID), leaving player B seated.
+        let removed_on_death = drain_seats_of(&mut seats, "00000000-0000-0000-0000-00000000000A");
+        assert_eq!(removed_on_death.len(), 1);
+        assert_eq!(removed_on_death[0].eid, 101);
+        assert_eq!(seats.len(), 1);
+        assert_eq!(seats[0].eid, 202);
+
+        // DimensionChange clears player B's seat immediately.
+        let removed_on_dim = drain_seats_of(&mut seats, "00000000-0000-0000-0000-00000000000b");
+        assert_eq!(removed_on_dim.len(), 1);
+        assert_eq!(removed_on_dim[0].eid, 202);
+        assert!(seats.is_empty());
+    }
+}
